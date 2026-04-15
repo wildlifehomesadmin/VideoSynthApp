@@ -1,0 +1,89 @@
+# ============================================================
+# VideoSynthApp Configuration
+# Copy this file to config.yaml and fill in your values.
+# NEVER commit config.yaml to git — it contains secrets.
+# ============================================================
+# ---- Command to use to run the program
+# ---- python src\main.py --site BirdBox1 --date 2026-03-24 --dry-run
+# ---- --site is optional
+# ---- --site if not included defaults to all sites in the config
+# ---- --site can put multiple sites --site BirdBox1 BirdBox2 BirdBox3
+# ---- --date is not optional
+# ---- --date if not included is defaulted to yesterday
+# ---- --download-only will only do the download portion
+# ---- --dry-run will do the detection process only
+# ---- UniFi Protect NVR ----
+nvr:
+  host: "192.168.x.x"            # IP address of your UNVR on the local network
+  api_key: "YOUR_UNIFI_API_KEY"  # Settings > Users > API Keys in UniFi OS (used for camera list)
+  username: "your_nvr_username"  # UniFi OS local username (used for video download auth)
+  password: "your_nvr_password"  # UniFi OS local password
+  verify_ssl: false               # NVR uses a self-signed cert; keep false
+  timeout_seconds: 120
+
+# ---- Claude (Anthropic) API ----
+claude:
+  api_key: "YOUR_CLAUDE_API_KEY"  # https://console.anthropic.com/
+  model: "claude-sonnet-4-6"
+  max_tokens: 2048
+
+# ---- Paths ----
+paths:
+  output_dir: "D:/ClaudeFileServer/VideoSynthApp_Data/output"   # Final MP4 + narration scripts
+  temp_dir:   "D:/ClaudeFileServer/VideoSynthApp_Data/temp"     # Raw downloads + intermediate clips
+  log_dir:    "D:/ClaudeFileServer/VideoSynthApp_Data/logs"     # Daily log files
+  ffmpeg_bin: "C:/path/to/ffmpeg.exe"                           # winget install Gyan.FFmpeg
+  yolo_model: "D:/ClaudeFileServer/VideoSynthApp_Data/models/train7_best.pt"  # Your trained model
+
+# ---- Detection Settings ----
+detection:
+  # Sample every Nth frame for YOLO inference (30 = ~1fps on 30fps video).
+  # Increase to 60 if CPU is too slow; decrease to 15 for higher sensitivity.
+  frame_sample_interval: 30
+  confidence_threshold: 0.55
+  clip_padding_seconds: 6      # Extra context before/after a detection window
+  target_classes:               # Custom model class IDs
+    - 0    # Bird
+  iou_merge_threshold_seconds: 35  # Merge windows within this many seconds
+  batch_size: 32                   # Frames per GPU batch (higher = faster, more VRAM)
+  half_precision: true             # FP16 inference (faster on RTX GPUs)
+
+# ---- Pipeline Behaviour ----
+pipeline:
+  skip_download_if_exists: true   # Resume-safe: skip camera if raw file already exists
+  cleanup_temp_on_success: false   # Delete temp/ files after a site finishes successfully
+  max_parallel_detections: 10      # Concurrent camera detection threads (global pool across all sites)
+  max_parallel_downloads: 4       # Concurrent NVR download streams
+  keep_chunks: true               # Set true to keep 1h download chunks in temp/ for inspection
+
+# ---- Sites ----
+# Define each bird/squirrel box site and which cameras cover it.
+# Camera IDs can be found in the UniFi Protect UI under each camera's settings,
+# or by running: python src/main.py --list-cameras
+sites:
+  - name: "BirdBox1"
+    output_slug: "BirdBox1"
+    stream_stitched: true   # set true to produce top/bottom vstack highlight clips in stitched_highlights/
+    cameras:
+      - id: "YOUR_CAMERA_ID_INSIDE"
+        label: "BirdBox1_inside"
+        stream_position: "bottom"
+        confidence_threshold: 0.55   # lower threshold for nest box interior
+      - id: "YOUR_CAMERA_ID_OUTSIDE"
+        label: "BirdBox1_outside"
+        stream_position: "top"
+        confidence_threshold: 0.75   # higher threshold to reduce false positives outdoors
+
+  # Add more sites below following the same pattern:
+  # - name: "BirdBox2"
+  #   output_slug: "BirdBox2"
+  #   stream_stitched: false
+  #   cameras:
+  #     - id: "YOUR_CAMERA_ID_INSIDE"
+  #       label: "BirdBox2_inside"
+  #       stream_position: "top"
+  #       confidence_threshold: 0.55
+  #     - id: "YOUR_CAMERA_ID_OUTSIDE"
+  #       label: "BirdBox2_outside"
+  #       stream_position: "bottom"
+  #       confidence_threshold: 0.75

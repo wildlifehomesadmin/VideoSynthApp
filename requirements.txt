@@ -1,0 +1,5 @@
+anthropic>=0.25.0
+ultralytics>=8.3.0
+opencv-python>=4.9.0
+requests>=2.31.0
+PyYAML>=6.0

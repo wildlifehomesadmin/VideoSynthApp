@@ -1,0 +1,26 @@
+# Virtual environment
+.venv/
+
+# Working data — canonical location is D:\ClaudeFileServer\VideoSynthApp_Data\
+# Listed here as a safeguard if accidentally recreated inside the repo
+temp/
+output/
+logs/
+training/
+runs/
+models/
+
+# Secrets — copy config.yaml.example to config.yaml and fill in your values
+config/config.yaml
+
+# Model weight files
+*.pt
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# OS
+Thumbs.db
+.DS_Store
