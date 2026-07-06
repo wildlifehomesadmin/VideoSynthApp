@@ -3,11 +3,12 @@
 ## What This Is
 An automated daily pipeline that pulls 24 hours of footage from a local UniFi Protect NVR, detects birds/animals using a custom fine-tuned YOLOv11 model, extracts the interesting clips, stitches them into one compiled MP4 per bird/squirrel box site, and generates a Claude-written narration script. Runs every morning via Windows Task Scheduler at 1:00 AM (not yet configured — do this after pipeline is fully verified).
 
-## Current Status (as of 2026-04-07)
+## Current Status (as of 2026-04-15)
 - Full pipeline code is written and working end-to-end
 - NVR authentication and video download working
-- Custom YOLO model v7 trained on 4,590 labeled images (BirdBox1-4), active and fully validated as of 2026-04-02
+- Custom YOLO model v8 trained on 5,604 labeled images (BirdBox1-4 + BirdBox1 false positive negatives), active as of 2026-04-15
 - BirdBox1 pipeline verified end-to-end: real bird detections, high confidence (mean 0.92 inside, 0.84 outside)
+- **BirdBox1 false positives fixed (v8):** inside bugs/sunlight-circle FPs and outside shadow FPs addressed by adding 1,014 negative frames (54 clips × 20 frames each). v8 metrics: Precision 96.8%, Recall 95.9%, mAP50 97.8%, mAP50-95 89.3% — essentially unchanged from v7, confirming no regression on real bird detection.
 - BirdBox2 verified with v3: false positives eliminated (3,998 → 1 inside; 4,748 → 525 outside)
 - BirdBox3 verified with v5: clean (73 inside events mean 0.855, 298 outside events mean 0.838)
 - BirdBox4 outside verified with v5/v6/v7: clean (2,290-2,302 events mean 0.884-0.895)
@@ -65,51 +66,80 @@ An automated daily pipeline that pulls 24 hours of footage from a local UniFi Pr
 ├── temp/YYYY-MM-DD/         # Working files (raw downloads + clips)
 ├── logs/                    # Daily log files
 ├── models/
-│   ├── train7_best.pt       # Active custom YOLO model (v7) ← ACTIVE
+│   ├── train8_best.pt       # Active custom YOLO model (v8) ← ACTIVE
+│   ├── train7_best.pt       # Previous model (v7) — kept as backup
 │   └── yolo11n.pt           # Base COCO model (auto-downloaded on first run)
-├── runs/detect/training/runs/   # All training run artifacts (v1-v7 weights, metrics)
+├── runs/train/              # v8 training artifacts (weights, metrics plots)
+├── runs/detect/training/runs/   # v1-v7 training artifacts
 └── training/
     ├── frames*/                  # Extracted frames (pre-labeling)
+    ├── frames_fp_birdbox1/       # 1,014 BirdBox1 false positive frames (v8 negatives)
     ├── roboflow_export*/         # Roboflow labeled dataset exports
-    └── dataset/
-        ├── images/train/    # 80% of labeled images (3,670 images)
-        ├── images/val/      # 20% of labeled images (920 images)
+    ├── roboflow_export_v8/       # v8 full project export (5,604 images, train-only split)
+    ├── dataset_v7/               # Backup of v7 dataset (4,590 images, 80/20 split)
+    └── dataset/                  # Active dataset (v8)
+        ├── images/train/    # 80% of labeled images (4,483 images)
+        ├── images/val/      # 20% of labeled images (1,121 images)
         ├── labels/train/    # YOLO format .txt annotation files
         ├── labels/val/
         └── data.yaml        # Dataset config (1 class: Bird)
 ```
+
+## Code layout (2026 refactor)
+`src/` is organized into packages that map to the two pipeline loops (see
+[docs/architecture.md](docs/architecture.md) for the full map, and
+[docs/build_plan.md](docs/build_plan.md) for the build plan):
+- `src/common/` — `config.py` (was config_loader.py), `utils.py`, `catalog.py` (SQLite seam)
+- `src/clip_detector/` — nightly loop: `run.py` (was main.py), `nvr_client.py`, `detector.py`,
+  `signals.py`, `clip_extractor.py`, `judge.py` (Claude Vision), `autolabel.py`, `phase_state.py`
+- `src/video_producer/` — triggered loop (Milestone 2, not built yet)
+- `src/training/` — `train_model.py`, `frame_extractor.py`
+- `src/digest/` — existing daily-digest `clip_stitcher.py`, `narrator.py`
 
 ## How to Run
 ```powershell
 # Activate venv
 .venv\Scripts\activate
 
-# Run full pipeline for all sites (defaults to yesterday's footage)
-python src\main.py
+# Run full pipeline for all enabled sites (defaults to yesterday's footage)
+python -m src.clip_detector.run
 
 # Run for one site only
-python src\main.py --site BirdBox1
+python -m src.clip_detector.run --site BirdBox1
 
 # Process a specific date
-python src\main.py --date 2026-03-24
+python -m src.clip_detector.run --date 2026-03-24
 
 # List all cameras on the NVR
-python src\main.py --list-cameras
+python -m src.clip_detector.run --list-cameras
 
 # Run without re-downloading (use existing temp files)
-python src\main.py --site BirdBox1 --dry-run
+python -m src.clip_detector.run --site BirdBox1 --dry-run
+
+# Estimate Claude Vision cost from a free detection pass, then exit
+python -m src.clip_detector.run --site BirdBox1 --date 2026-03-24 --dry-run --estimate-cost
 ```
 
 ### Training Workflow
 ```powershell
-# Extract frames from detection clips (recommended approach)
-python src\frame_extractor.py --source temp/2026-03-24/clips/BirdBox1/BirdBox1_inside --output training/frames --interval 30 --max-frames 300
+# Extract frames from detection clips — fixed interval (good for clips of known length)
+python -m src.training.frame_extractor --source temp/2026-03-24/clips/BirdBox1/BirdBox1_inside --output training/frames --interval 30 --max-frames 300
 
-# Extract random empty frames from raw video (for negative examples)
-# Use a Python script with cv2 seeking rather than frame_extractor.py on raw 24h video (too slow)
+# Extract frames evenly distributed across each clip's full duration (recommended for FP clips of varying length)
+# --frames-per-clip N guarantees exactly N frames spread start-to-finish regardless of clip length
+python -m src.training.frame_extractor --source "D:/False positives" --output "D:/ClaudeFileServer/VideoSynthApp_Data/training/frames_fp_birdbox1" --frames-per-clip 20
+
+# NOTE: the Clip Detector now auto-mines training data (empty-label negatives from
+# "YOLO fired + Claude says no bird") into training/auto_labeled/DATE/SITE/ — review
+# summary.json, then merge + retrain. This largely replaces the manual Roboflow FP loop.
 
 # Train/retrain model after labeling in Roboflow and exporting YOLOv11 format
-python src\train_model.py --data training/dataset/data.yaml --epochs 100 --batch 16
+# Note: --model and --project must be absolute paths since models/ and runs/ are in the data root
+python -m src.training.train_model `
+  --data "D:/ClaudeFileServer/VideoSynthApp_Data/training/dataset/data.yaml" `
+  --model "D:/ClaudeFileServer/VideoSynthApp_Data/models/yolo11n.pt" `
+  --project "D:/ClaudeFileServer/VideoSynthApp_Data/runs" `
+  --epochs 100 --batch 16
 ```
 
 ## Camera Sites Configured
@@ -188,10 +218,10 @@ C:\Users\psagu\AppData\Local\Microsoft\WinGet\Packages\Gyan.FFmpeg_Microsoft.Win
 This path is set in config.yaml under `paths.ffmpeg_bin`.
 
 ### YOLO Detection — Custom Fine-Tuned Model
-- **Active model:** `runs/detect/training/runs/train7/weights/best.pt` (v7, trained on BirdBox1-4 images)
-- **Training data:** 4,590 labeled images — BirdBox1 (positives), BirdBox2-4 (negatives + some positives), labeled in Roboflow
+- **Active model:** `D:/ClaudeFileServer/VideoSynthApp_Data/models/train8_best.pt` (v8, trained on BirdBox1-4 + BirdBox1 FP negatives)
+- **Training data:** 5,604 labeled images — BirdBox1 (positives + 1,014 new FP negatives), BirdBox2-4 (negatives + some positives), labeled in Roboflow
 - **Model class:** 1 class — `Bird` (class ID 0). NOT using COCO class IDs anymore.
-- **Performance (v7):** Precision 97.0%, Recall 97.6%, mAP50 98.4%, mAP50-95 89.5%
+- **Performance (v8):** Precision 96.8%, Recall 95.9%, mAP50 97.8%, mAP50-95 89.3%
 - **Per-camera confidence thresholds (current):**
   - BirdBox1 inside: 0.35, BirdBox1 outside: 0.55
   - BirdBox2 inside: 0.35, BirdBox2 outside: 0.55
@@ -212,7 +242,8 @@ This path is set in config.yaml under `paths.ffmpeg_bin`.
 - **v4 (train4/):** 4,498 images, added BirdBox3 (335 frames) + BirdBox4 (1,337 frames, mix of negatives and some positives). BirdBox3 clean; BirdBox4 outside had ambiguous small-bird labels causing false positives.
 - **v5 (train5/):** 4,498 images (same), BirdBox4 outside labels cleaned in Roboflow (removed ambiguous small-bird annotations). BirdBox4 outside fixed (2,302 events mean 0.895). BirdBox4 inside still elevated — lacks confirmed positive bird examples, threshold raised to 0.75 as workaround.
 - **v6 (train6/):** 4,551 images, added 53 new BirdBox4 inside negative frames from 3 specific false-positive clips (30622.5s, 31047.5s, 36146.6s). Those 3 clips eliminated. Mean conf 0.929. Precision 96.7%, Recall 96.5%, mAP50 98.3%.
-- **v7 (train7/):** 4,590 images, added 39 more BirdBox4 inside negative frames (clips 35742.6s, 36416.6s, 38720.7s) + corrected 667 existing BirdBox4 inside annotations in Roboflow (some empty boxes had been incorrectly labeled as birds). Precision 97.0%, Recall 97.6%, mAP50 98.4%, mAP50-95 89.5%. Validated 2026-04-02: BirdBox4 inside 37 clips mean 0.930, outside 41 clips mean 0.895, all 6 targeted FP clips eliminated, clean diurnal pattern confirmed. ← ACTIVE
+- **v7 (train7/):** 4,590 images, added 39 more BirdBox4 inside negative frames (clips 35742.6s, 36416.6s, 38720.7s) + corrected 667 existing BirdBox4 inside annotations in Roboflow (some empty boxes had been incorrectly labeled as birds). Precision 97.0%, Recall 97.6%, mAP50 98.4%, mAP50-95 89.5%. Validated 2026-04-02: BirdBox4 inside 37 clips mean 0.930, outside 41 clips mean 0.895, all 6 targeted FP clips eliminated, clean diurnal pattern confirmed.
+- **v8 (runs/train/):** 5,604 images, added 1,014 BirdBox1 false positive frames as negatives (19 inside clips: bugs crawling inside box + circular sunlight spot through entry hole; 35 outside clips: shadow from adjacent camera cast on box exterior). Frames extracted at 20 evenly-distributed frames per clip using new `--frames-per-clip` option. Precision 96.8%, Recall 95.9%, mAP50 97.8%, mAP50-95 89.3%. No regression on real bird detection. Trained 2026-04-15. ← ACTIVE
 - All models trained for 100 epochs, batch 16, imgsz 640 on RTX 3080 Ti (~20-35 min per training run)
 - Roboflow used for labeling. Export as YOLOv11 format (exports to `train/images/` and `train/labels/`), then split 80/20 locally.
 - **Important:** Roboflow full-project export includes ALL images (old + new). When merging for existing sites with corrected annotations, overwrite ALL labels for that site (not just new images) — corrected annotations must replace old ones in the dataset.
@@ -279,7 +310,8 @@ Each box has a unique visual environment. The model will produce false positives
 **Retraining workflow for a new site:**
 1. Add site to config.yaml, run pipeline once
 2. Check detection CSVs — if mean conf <0.70 or thousands of events, it's false positives
-3. Extract frames: `python src/frame_extractor.py --source temp/DATE/clips/SITE/CAMERA --output training/frames_SITE --interval 30 --max-frames 5`
+3. Extract frames: `python src/frame_extractor.py --source temp/DATE/clips/SITE/CAMERA --output training/frames_SITE --frames-per-clip 20`
+   (Use `--frames-per-clip 20` rather than `--interval`/`--max-frames` — clips vary in length and this guarantees even temporal coverage from each one)
 4. Upload to Roboflow, leave blank (or box real animals), export as YOLOv11 format
 5. Roboflow exports full project to `train/images/` and `train/labels/`. Filter by site name to add only new images to dataset (80/20 split), avoid duplicating existing entries.
 6. Retrain: `python src/train_model.py --data training/dataset/data.yaml --epochs 100 --batch 16`
@@ -287,6 +319,11 @@ Each box has a unique visual environment. The model will produce false positives
 8. Delete old clips, re-run pipeline, compare confidence CSVs
 
 **Efficiency tip:** Add ALL new sites to config.yaml and run once, then extract frames and label all sites in one Roboflow session before retraining — one retrain covers all new sites.
+
+**Known BirdBox1 false positive patterns (addressed in v8):**
+- *Inside:* Bugs crawling inside the box trigger detections. Circular spot of sunlight shining through the entry hole also fires.
+- *Outside:* Shadow from an adjacent camera casting onto the box exterior triggers detections.
+- Fix: 54 FP clips (19 inside, 35 outside) → 1,014 negative frames added in v8.
 
 ### Stitched Highlight Extraction (Phase 2.5) (2026-04-07)
 
@@ -324,6 +361,53 @@ The Linux laptop runs Docker containers (`linux/restream_scripts/`) that pull RT
 
 **To activate stitched highlights for a site:**
 Set `stream_stitched: true` in config.yaml for that site. No other setup needed — uses already-downloaded files from Phase 1.
+
+### YouTube Live Scheduling (Direct-to-YouTube, cron-driven) (2026-06-16)
+
+The live YouTube stream for BirdBox1 inside was moved **off Restreamer** (which was unstable) to **direct RTSP→YouTube** via an FFmpeg/VAAPI Docker container. It now starts/stops on a daily schedule via cron. This replaces the old `yt_rotator.py` approach.
+
+**Two independent layers (the source of much past confusion):**
+- **Ingest** — the FFmpeg Docker container pushing bytes to a YouTube *stream key*. Started/stopped by `docker run`/`docker stop`.
+- **Broadcast** — the YouTube *liveBroadcast* object (the public watch page). Created via the YouTube Data API.
+
+**Critical fact — YouTube deprecated "default broadcasts" on 2020-09-01.** A reusable stream key no longer perpetually auto-creates/ends a broadcast when you push to it. Every go-live needs a broadcast object created *per event* (API `liveBroadcasts.insert` + `bind`). Auto-start/auto-stop still exist but are now **per-broadcast properties** (`enableAutoStart`/`enableAutoStop`), which is why the toggles only appear on scheduled streams in YouTube Studio, never on the bare key. See: developers.google.com/youtube/v3/live/guides/migration-guide-default-broadcasts
+
+**Current architecture (Architecture A + minimal API, single-source multi-box):**
+```
+Morning (cron, ONE token):  golive.sh <box>
+   = yt_broadcast.py --start --box <box>   (create broadcast w/ enableAutoStart+enableAutoStop=True, bind to box's key)
+   && stream-box.sh <box>                  (FFmpeg encoder → YouTube AUTO-STARTS the bound broadcast)
+Night (cron, ONE token):    endlive.sh <box>
+   = docker stop yt-<box>                   (stop ingest first)
+   && yt_broadcast.py --stop --box <box>    (transition the broadcast to 'complete' — deterministic)
+```
+
+**Single source of truth = `linux/boxes.json`.** Each box is one entry keyed by its name (e.g. `bb1-inside`) holding `stream_id` + `rtsp` + `title` (+ optional `scale`/`vbitrate`/`maxrate`/`bufsize`/`privacy`/`description`, defaults applied). From the box name, everything else is **derived**, not re-typed:
+- container name = `yt-<box>`
+- per-box state file = `current_broadcast_<box>.json` (so boxes never collide — see below)
+- **rtmp ingest key is looked up from `stream_id` via the API** (`--env`), so the encoder never hardcodes the key and it can't drift out of sync with what the broadcast binds to (this eliminates the old #1 footgun).
+Adding a box = add one `boxes.json` entry + two cron lines referencing the name. Nothing else.
+
+**Stitched (top/bottom) streams** are just `"type": "split"` in the box entry, with `rtsp_top` + `rtsp_bottom` (instead of `rtsp`), a per-input `scale` like `1280:720`, and optional `sync_offset_frames` (default 30 = 1s @30fps, the cross-camera latency fix). Only the encoder branches: `stream-box.sh` reads `TYPE` from `--env` and builds either the single-input command or the two-input `vstack` command. The broadcast/identity layer (`--start`/`--stop`/`golive`/`endlive`/container name/state file) is identical for both types. `-re` on both inputs is required for vstack sync.
+
+**Why per-box state files (real bug, 2026-06-21):** previously two copies of the script in one dir shared a single `current_broadcast.json`, so box1's `--stop` read box2's last-written broadcast ID and ended box2. One script + `--box` + `current_broadcast_<box>.json` is the fix. (`--stop` ends only the one ID in that box's state file, never "all".)
+
+**YouTube's auto-stop is unreliable** — it parks the broadcast in a "reconnecting" state instead of ending it when ingest drops. So `endlive.sh` ends it explicitly via `--stop`. `enableAutoStop=True` is kept only as a fallback. Explicit `--stop` is safe (unlike the old yt_rotator) because ingest is stopped FIRST — no lingering RTMP feed to spawn a replacement broadcast.
+
+**Files (`linux/`):**
+- `boxes.json` — the single config. Edit this, not the code.
+- `yt_broadcast.py` — multi-box broadcast manager. Commands: `--auth`, `--list-streams`, `--list-boxes`, `--start/--stop/--status/--env --box <name>`. Logs to stderr so `--env` stdout is eval-clean. Replaces `yt_rotator.py`.
+- `restream_scripts/stream-box.sh <box>` — generic encoder (`docker run` named `yt-<box>`, `--restart unless-stopped`); pulls all settings from `yt_broadcast.py --env`.
+- `restream_scripts/golive.sh <box>` / `endlive.sh <box>` — cron wrappers (the only things cron calls).
+- `yt_rotator.py` — reference only; **do not schedule it** (its auto-flags-OFF + continuous-ingest model caused duplicate broadcasts ~12h apart).
+- `restream_scripts/setup-backyardbox1-inside-premium-1080p-youtube-scheduled.sh` — superseded by `stream-box.sh`; kept for reference.
+
+**Key correctness requirements:**
+- Keep the daily on-window **≤12h** to stay under YouTube's max broadcast length (avoids mid-stream rollover).
+- `--restart unless-stopped` (NOT `always`): a host reboot during the off-window must not relaunch the encoder off-schedule; continuous ingest with no bound broadcast is what spawns rogue broadcasts.
+- The `restreamer-watchdog.sh` cron only restarts the `restreamer` container, so it does NOT fight the scheduled `docker stop` of the FFmpeg streamers.
+
+**Deployment on the Linux server:** `yt_broadcast.py` + `boxes.json` + `token.json` + `client_secrets.json` in `~/yt-rotator/`, run via `~/yt-rotator/venv/bin/python`; the `*.sh` wrappers wherever you keep them (set `YT_PY`/`YT_APP` env vars if paths differ from the defaults baked into the scripts). Only BirdBox1 inside is direct-to-YouTube so far; the other `restream_scripts/` still target Restreamer (`192.168.3.50`).
 
 ### Download Performance
 - NVR supports 4 concurrent video export streams (tested, works fine)

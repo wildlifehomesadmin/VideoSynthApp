@@ -9,7 +9,7 @@ import logging
 import subprocess
 from pathlib import Path
 
-from .clip_extractor import ExtractedClip
+from ..clip_detector.clip_extractor import ExtractedClip
 
 log = logging.getLogger(__name__)
 

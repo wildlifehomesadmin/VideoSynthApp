@@ -24,7 +24,7 @@ from pathlib import Path
 import requests
 import urllib3
 
-from .config_loader import NVRConfig
+from ..common.config import NVRConfig
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -443,6 +443,8 @@ def download_video(
             for p in chunk_paths:
                 escaped = str(p).replace("\\", "/").replace("'", "\\'")
                 f.write(f"file '{escaped}'\n")
+        log.info("  Concatenating %d chunks → %s (may take several minutes)...",
+                 len(chunk_paths), output_path.name)
         result = subprocess.run(
             [ffmpeg_bin, "-y", "-f", "concat", "-safe", "0",
              "-i", str(concat_list),

@@ -11,8 +11,8 @@ from pathlib import Path
 
 import anthropic
 
-from .clip_extractor import ExtractedClip
-from .config_loader import ClaudeConfig
+from ..clip_detector.clip_extractor import ExtractedClip
+from ..common.config import ClaudeConfig
 
 log = logging.getLogger(__name__)
 

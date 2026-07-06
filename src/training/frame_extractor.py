@@ -136,6 +136,56 @@ def extract_random_frames(
     return saved
 
 
+def extract_frames_uniform(
+    video_path: Path,
+    output_dir: Path,
+    n_frames: int,
+) -> int:
+    """Extract exactly n_frames evenly distributed across the full clip duration.
+
+    Unlike extract_frames (which samples every Nth frame), this guarantees the
+    same number of frames regardless of clip length — useful when clips vary
+    from a few seconds to several minutes.
+    """
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        log.error("Cannot open video: %s", video_path)
+        return 0
+
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    stem = video_path.stem
+
+    if total_frames <= 0:
+        log.warning("Could not read frame count from %s", video_path.name)
+        cap.release()
+        return 0
+
+    actual_n = min(n_frames, total_frames)
+    # Evenly spaced indices across [0, total_frames)
+    indices = [int(i * total_frames / actual_n) for i in range(actual_n)]
+
+    log.info(
+        "Extracting %d uniform frames from %s (%.0f fps, %d total frames)",
+        actual_n, video_path.name, fps, total_frames,
+    )
+
+    saved = 0
+    for frame_idx in indices:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+        ret, frame = cap.read()
+        if not ret:
+            continue
+        timestamp_sec = frame_idx / fps
+        filename = f"{stem}_{timestamp_sec:.1f}s.jpg"
+        cv2.imwrite(str(output_dir / filename), frame)
+        saved += 1
+
+    cap.release()
+    log.info("Extracted %d frames from %s", saved, video_path.name)
+    return saved
+
+
 def find_videos(path: Path) -> list[Path]:
     """Find all video files in a path (file or directory)."""
     extensions = {".mp4", ".avi", ".mkv", ".mov"}
@@ -157,6 +207,9 @@ def main() -> int:
     p.add_argument("--from-clips", default=None, help="Extract from clip directory instead of raw video")
     p.add_argument("--random-empty", type=int, default=0, help="Also extract N random empty frames per video")
     p.add_argument("--max-frames", type=int, default=None, help="Max frames to extract per video")
+    p.add_argument("--frames-per-clip", type=int, default=None,
+                   help="Extract exactly N frames evenly distributed across each clip's full duration "
+                        "(good for clips of varying length; overrides --interval/--max-frames)")
     args = p.parse_args()
 
     source = Path(args.from_clips or args.source)
@@ -172,7 +225,10 @@ def main() -> int:
 
     total_saved = 0
     for video in videos:
-        saved = extract_frames(video, output_dir, interval=args.interval, max_frames=args.max_frames)
+        if args.frames_per_clip is not None:
+            saved = extract_frames_uniform(video, output_dir, n_frames=args.frames_per_clip)
+        else:
+            saved = extract_frames(video, output_dir, interval=args.interval, max_frames=args.max_frames)
         total_saved += saved
 
         if args.random_empty > 0:

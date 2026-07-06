@@ -3,15 +3,16 @@
 # Copy this file to config.yaml and fill in your values.
 # NEVER commit config.yaml to git — it contains secrets.
 # ============================================================
-# ---- Command to use to run the program
-# ---- python src\main.py --site BirdBox1 --date 2026-03-24 --dry-run
-# ---- --site is optional
-# ---- --site if not included defaults to all sites in the config
-# ---- --site can put multiple sites --site BirdBox1 BirdBox2 BirdBox3
-# ---- --date is not optional
-# ---- --date if not included is defaulted to yesterday
-# ---- --download-only will only do the download portion
-# ---- --dry-run will do the detection process only
+# ---- Commands ----
+# Nightly Clip Detector (all boxes, one command):
+#   python -m src.clip_detector.run
+# One box / a specific date / reuse existing footage:
+#   python -m src.clip_detector.run --site BirdBox1 --date 2026-03-24 --dry-run
+# Estimate Claude Vision cost from a free detection pass, then exit:
+#   python -m src.clip_detector.run --site BirdBox1 --date 2026-03-24 --dry-run --estimate-cost
+# Other flags: --list-cameras, --download-only
+#   --site defaults to all enabled sites; --date defaults to yesterday.
+
 # ---- UniFi Protect NVR ----
 nvr:
   host: "192.168.x.x"            # IP address of your UNVR on the local network
@@ -20,70 +21,110 @@ nvr:
   password: "your_nvr_password"  # UniFi OS local password
   verify_ssl: false               # NVR uses a self-signed cert; keep false
   timeout_seconds: 120
+  download_retries: 3             # retry a failed 1h chunk this many times
+  retry_backoff_seconds: 10
 
-# ---- Claude (Anthropic) API ----
+# ---- Claude (Anthropic) API ----  [pay-per-token; NOT the Max subscription]
 claude:
-  api_key: "YOUR_CLAUDE_API_KEY"  # https://console.anthropic.com/
-  model: "claude-sonnet-4-6"
+  api_key: "YOUR_CLAUDE_API_KEY"      # https://console.anthropic.com/
+  model: "claude-sonnet-4-6"          # narration TEXT model (daily .txt)
   max_tokens: 2048
+  judgment_model: "claude-haiku-4-5"  # vision JUDGE. options: claude-haiku-4-5 | claude-sonnet-4-6 | claude-opus-4-8
+  editorial_model: "claude-opus-4-8"  # story EDITOR (Video Producer). options: same as above
+  use_batches: true                   # true = Batches API (50% cheaper, async ≤24h) | false = live calls
+  daily_cost_cap_usd: 5.00            # halt judging if a run would exceed this. 0 = no cap
 
 # ---- Paths ----
 paths:
-  output_dir: "D:/ClaudeFileServer/VideoSynthApp_Data/output"   # Final MP4 + narration scripts
+  output_dir: "D:/ClaudeFileServer/VideoSynthApp_Data/output"   # Final MP4 + narration + clips library
   temp_dir:   "D:/ClaudeFileServer/VideoSynthApp_Data/temp"     # Raw downloads + intermediate clips
   log_dir:    "D:/ClaudeFileServer/VideoSynthApp_Data/logs"     # Daily log files
   ffmpeg_bin: "C:/path/to/ffmpeg.exe"                           # winget install Gyan.FFmpeg
-  yolo_model: "D:/ClaudeFileServer/VideoSynthApp_Data/models/train7_best.pt"  # Your trained model
+  yolo_model: "D:/ClaudeFileServer/VideoSynthApp_Data/models/train9_best.pt"  # Your trained model
+
+# ---- Catalog (SQLite — a single file, no server/Docker) ----
+catalog:
+  db_path: "D:/ClaudeFileServer/VideoSynthApp_Data/catalog.sqlite"
+  # (optional — defaults to <output_dir>/../catalog.sqlite if omitted)
 
 # ---- Detection Settings ----
 detection:
-  # Sample every Nth frame for YOLO inference (30 = ~1fps on 30fps video).
-  # Increase to 60 if CPU is too slow; decrease to 15 for higher sensitivity.
-  frame_sample_interval: 30
-  confidence_threshold: 0.55
-  clip_padding_seconds: 6      # Extra context before/after a detection window
+  frame_sample_interval: 30     # Sample every Nth frame (30 = ~1fps on 30fps video)
+  bird_confidence: 0.55         # min YOLO conf (0-1) to count a bird PRESENT in a frame.
+                                #   used in BOTH modes: 'arrivals' gates clips; 'activity' defines
+                                #   present/absent for the count. per-camera override below. (was: confidence_threshold)
+  clip_padding_seconds: 6       # Extra context before/after a detection window
   target_classes:               # Custom model class IDs
     - 0    # Bird
-  iou_merge_threshold_seconds: 35  # Merge windows within this many seconds
-  batch_size: 32                   # Frames per GPU batch (higher = faster, more VRAM)
-  half_precision: true             # FP16 inference (faster on RTX GPUs)
+  iou_merge_threshold_seconds: 35  # ('arrivals' mode) merge windows within this many seconds
+  batch_size: 32                # Frames per GPU batch (higher = faster, more VRAM)
+  half_precision: true          # FP16 inference (faster on RTX GPUs)
+  mode: auto                    # global default detection mode: auto | arrivals | activity (per-site override below)
+  compute_audio: false          # true = also compute an audio-loudness signal (one extra ffmpeg pass)
+  scan_window:                  # hours of day to scan, 24h clock "HH:MM"
+    start: "00:00"              # default = full day (safe; catches nocturnal predators)
+    end:   "24:00"              # daylight-only speed option: start "06:00", end "21:00"
+  activity:                     # clip-sensitivity knobs for 'activity' mode (occupied nests)
+    min_gap_seconds: 20         # merge candidate windows closer together than this
+    use_motion: false           # pixel-diff motion as a clip trigger. Keep OFF: it can't tell IR
+                                #   sensor grain from a real animal, so it floods empty/night footage
+                                #   with false clips. Clips come from YOLO detections instead.
+    motion_sensitivity: 3.0     # only used when use_motion=true; higher = FEWER motion clips (robust-z)
+    audio_sensitivity: 3.0      # higher = FEWER audio-spike clips
+    min_stable_frames: 2        # count must hold steady this many samples before a transition counts (debounce)
+
+# ---- Judgment (Claude Vision) ----
+judgment:
+  enabled: false                # master switch for the Claude Vision judge (per-site judgment_enabled too)
+  frames_per_clip: 6            # frames per clip sent to Claude Vision
+  frame_downscale_px: 512       # long-edge px of judged frames (smaller = cheaper)
+  max_clips_per_run: 40         # cap per box per day (0 = unlimited); tames nestling-phase cost
+  estimate_cost: false          # true = same as passing --estimate-cost
+
+# ---- Auto-labeling (mine YOLO training data from Claude verdicts) ----
+autolabel:
+  enabled: true                 # stage training data to training/auto_labeled/DATE/SITE/
+  mine_negatives: true          # "YOLO fired + Claude says no bird" -> empty-label negative
+  mine_positives: true          # "YOLO fired + Claude confirms bird" -> keep YOLO's box as positive
 
 # ---- Pipeline Behaviour ----
 pipeline:
   skip_download_if_exists: true   # Resume-safe: skip camera if raw file already exists
-  cleanup_temp_on_success: false   # Delete temp/ files after a site finishes successfully
-  max_parallel_detections: 10      # Concurrent camera detection threads (global pool across all sites)
+  cleanup_temp_on_success: false  # Delete temp/ raw+clips after a site finishes (keepers already moved to library)
+  max_parallel_detections: 10     # Concurrent camera detection threads (global pool across all sites)
   max_parallel_downloads: 4       # Concurrent NVR download streams
-  keep_chunks: true               # Set true to keep 1h download chunks in temp/ for inspection
+  keep_chunks: false              # true = keep 1h download chunks in temp/ for inspection
+  keep_clips: true                # true = move keeper clips to output/DATE/SITE/clips/ (durable) | false = delete
+  clips_library_subdir: clips
 
 # ---- Sites ----
 # Define each bird/squirrel box site and which cameras cover it.
-# Camera IDs can be found in the UniFi Protect UI under each camera's settings,
-# or by running: python src/main.py --list-cameras
+# Camera IDs: UniFi Protect UI, or `python -m src.clip_detector.run --list-cameras`
 sites:
   - name: "BirdBox1"
     output_slug: "BirdBox1"
-    stream_stitched: true   # set true to produce top/bottom vstack highlight clips in stitched_highlights/
+    enabled: true                 # false = skip this whole site this run
+    download: true                # false = don't pull from NVR; use existing footage (per-site dry-run)
+    detection_mode: auto          # auto | arrivals | activity
+                                  #   auto     = system picks from the box's current nesting phase (recommended)
+                                  #   arrivals = nest empty: any bird showing up = a clip
+                                  #   activity = bird resident: clip only CHANGES (arrivals/departures/feeding/motion/audio)
+    species: [bluebird, tree_swallow]  # hint for phase-timing + judgment. options: bluebird | tree_swallow | nuthatch | house_wren | unknown
+    judgment_enabled: true        # false = detect + catalog but skip Claude Vision (no vision cost)
+    stream_stitched: true         # top/bottom vstack highlight clips (arrivals mode; occupied deferred to Video Producer)
+    # scan_window:                # optional per-site override of detection.scan_window
+    #   start: "06:00"
+    #   end:   "21:00"
     cameras:
       - id: "YOUR_CAMERA_ID_INSIDE"
         label: "BirdBox1_inside"
-        stream_position: "bottom"
-        confidence_threshold: 0.55   # lower threshold for nest box interior
+        enabled: true             # false = skip this camera (e.g. dead cam / SquirrelBox Inside2)
+        stream_position: "bottom" # top | bottom — half of the stacked inside+outside highlight this camera occupies
+        bird_confidence: 0.55     # per-camera override of detection.bird_confidence (was: confidence_threshold)
       - id: "YOUR_CAMERA_ID_OUTSIDE"
         label: "BirdBox1_outside"
+        enabled: true
         stream_position: "top"
-        confidence_threshold: 0.75   # higher threshold to reduce false positives outdoors
+        bird_confidence: 0.75     # higher threshold outdoors to reduce false positives
 
-  # Add more sites below following the same pattern:
-  # - name: "BirdBox2"
-  #   output_slug: "BirdBox2"
-  #   stream_stitched: false
-  #   cameras:
-  #     - id: "YOUR_CAMERA_ID_INSIDE"
-  #       label: "BirdBox2_inside"
-  #       stream_position: "top"
-  #       confidence_threshold: 0.55
-  #     - id: "YOUR_CAMERA_ID_OUTSIDE"
-  #       label: "BirdBox2_outside"
-  #       stream_position: "bottom"
-  #       confidence_threshold: 0.75
+  # Add more sites below following the same pattern.

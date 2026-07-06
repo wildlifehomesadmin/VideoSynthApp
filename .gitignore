@@ -2,13 +2,15 @@
 .venv/
 
 # Working data — canonical location is D:\ClaudeFileServer\VideoSynthApp_Data\
-# Listed here as a safeguard if accidentally recreated inside the repo
-temp/
-output/
-logs/
-training/
-runs/
-models/
+# Listed here as a safeguard if accidentally recreated inside the repo.
+# Anchored to the repo root (leading /) so they don't also match code dirs
+# like src/training/.
+/temp/
+/output/
+/logs/
+/training/
+/runs/
+/models/
 
 # Secrets — copy config.yaml.example to config.yaml and fill in your values
 config/config.yaml
